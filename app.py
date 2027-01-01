@@ -3,7 +3,7 @@ import os
 
 from aiohttp import web
 
-from controller_bot import build_controller_app
+from controller_bot import build_controller_app, set_menu
 from worker import BatchWorker
 
 PORT = int(os.environ.get("PORT", "10000"))
@@ -25,14 +25,14 @@ async def main() -> None:
     bot_app = build_controller_app()
     await bot_app.initialize()
     await bot_app.start()
+    await set_menu(bot_app)
     await bot_app.updater.start_polling(drop_pending_updates=True)
 
     worker = BatchWorker()
     worker_task = asyncio.create_task(worker.run_loop())
 
     try:
-        while True:
-            await asyncio.sleep(3600)
+        await worker_task  # if the worker dies, exit so the host restarts us
     finally:
         worker_task.cancel()
         await bot_app.updater.stop()

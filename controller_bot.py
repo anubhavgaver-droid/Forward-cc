@@ -1,11 +1,12 @@
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pymongo import MongoClient, ReturnDocument
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -33,7 +34,9 @@ SMALL_CAPS_MAP = str.maketrans(
 
 
 def sc(text: str) -> str:
-    return text.translate(SMALL_CAPS_MAP)
+    # /commands and @usernames must stay normal or Telegram cannot tap them
+    parts = re.split(r"([/@][A-Za-z0-9_]+)", text)
+    return "".join(p if i % 2 else p.translate(SMALL_CAPS_MAP) for i, p in enumerate(parts))
 
 
 def change_topic_keyboard() -> InlineKeyboardMarkup:
@@ -46,11 +49,11 @@ DEEP_LINK_PATTERNS = [
     re.compile(
         r"(?:https?://)?(?:www\.)?"
         r"(?:t\.me|tm\.me|telegram\.me|telegram\.dog|telegram\.space|tx\.me|telega\.one)"
-        r"/([A-Za-z0-9_]{3,})/?\?[^\s]*start=([^&\s]+)",
+        r"/([A-Za-z0-9_]{3,})/?\?(?:[^\s]*&)?start=([^&\s]+)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"tg://resolve\?[^\s]*domain=([A-Za-z0-9_]{3,})[^\s]*&?start=([^&\s]+)",
+        r"tg://resolve\?[^\s]*domain=([A-Za-z0-9_]{3,})[^\s]*&start=([^&\s]+)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -63,7 +66,18 @@ INLINE_TOPIC_RE = re.compile(r"@t(\d+)\b", re.IGNORECASE)
 
 
 def is_admin(uid: Optional[int]) -> bool:
-    return bool(uid) and (not ADMIN_IDS or uid in ADMIN_IDS)
+    return bool(uid) and uid in ADMIN_IDS
+
+
+def message_text(msg) -> str:
+    """Text/caption plus hidden hyperlinks and inline button URLs."""
+    parts = [msg.text or msg.caption or ""]
+    for e in list(msg.entities or []) + list(msg.caption_entities or []):
+        if e.url:
+            parts.append(e.url)
+    if msg.reply_markup:
+        parts += [b.url for row in msg.reply_markup.inline_keyboard for b in row if b.url]
+    return "\n".join(parts).strip()
 
 
 def extract_all_links(text: str) -> List[Tuple[Optional[str], str, Optional[int]]]:
@@ -72,15 +86,19 @@ def extract_all_links(text: str) -> List[Tuple[Optional[str], str, Optional[int]
 
     inline_topic_match = INLINE_TOPIC_RE.search(text)
     msg_topic_override = int(inline_topic_match.group(1)) if inline_topic_match else None
+    default_override = msg_topic_override
 
-    for pattern in DEEP_LINK_PATTERNS[:2]:
-        for match in pattern.finditer(text):
-            bot_username = match.group(1)
-            payload = unquote(match.group(2)).strip()
-            key = (bot_username.lower(), payload)
-            if payload and key not in seen:
-                seen.add(key)
-                found.append((bot_username, payload, msg_topic_override))
+    for line in text.splitlines():
+        own = INLINE_TOPIC_RE.search(line)
+        topic = int(own.group(1)) if own else default_override
+        for pattern in DEEP_LINK_PATTERNS[:2]:
+            for match in pattern.finditer(line):
+                bot_username = match.group(1)
+                payload = INLINE_TOPIC_RE.sub("", unquote(match.group(2))).strip()
+                key = (bot_username.lower(), payload)
+                if payload and key not in seen:
+                    seen.add(key)
+                    found.append((bot_username, payload, topic))
 
     for match in DEEP_LINK_PATTERNS[2].finditer(text):
         decoded_url = unquote(match.group(1))
@@ -123,7 +141,11 @@ def _next_batch_seq() -> int:
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
-    if not user or not msg or not is_admin(user.id):
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        if not ADMIN_IDS:
+            await msg.reply_text(f"Set ADMIN_IDS={user.id} in your hosting env, then redeploy.")
         return
     await msg.reply_text(
         f"⚡ {sc('advance batch controller')}\n"
@@ -134,7 +156,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• /usetopic <name>  |  /topics\n"
         f"• /setstring <session_string>\n"
         f"• /batch  |  /done  |  /clearqueue\n"
-        f"• /status\n"
+        f"• /status  |  /cancel  |  /retry\n"
         f"• {sc('inline topic override')}: <link> @t105",
         reply_markup=change_topic_keyboard(),
     )
@@ -162,6 +184,9 @@ async def settopic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(sc("usage: /settopic -1001234567890 42"))
         return
     chat_id, topic_id = context.args[0], context.args[1]
+    if not re.fullmatch(r"-?\d+", chat_id) or not topic_id.isdigit():
+        await msg.reply_text(sc("usage: /settopic -1001234567890 42"))
+        return
     settings_col.update_one({"_id": "target_chat_id"}, {"$set": {"value": chat_id}}, upsert=True)
     settings_col.update_one({"_id": "target_topic_id"}, {"$set": {"value": topic_id}}, upsert=True)
     await msg.reply_text(
@@ -175,7 +200,7 @@ async def change_topic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     msg = update.effective_message
     if not user or not msg or not is_admin(user.id):
         return
-    if not context.args or not context.args[0].lstrip("-").isdigit():
+    if not context.args or not context.args[0].isdigit():
         await msg.reply_text(sc("usage: /topic <topic_id>"))
         return
 
@@ -265,7 +290,10 @@ async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not context.args:
         await msg.reply_text(sc("usage: /setstring <session_string>"))
         return
-    session_str = " ".join(context.args).strip()
+    if update.effective_chat.type != "private":
+        await msg.reply_text(sc("use this only in private chat"))
+        return
+    session_str = "".join(context.args)
     chat_id = update.effective_chat.id if update.effective_chat else user.id
     jobs_col.insert_one({
         "type": "set_session",
@@ -274,7 +302,11 @@ async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "status": "pending",
         "created_at": datetime.now(timezone.utc),
     })
-    await msg.reply_text(f"⏳ {sc('session update job queued')}")
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    await context.bot.send_message(chat_id, f"⏳ {sc('session update job queued')}")
 
 
 async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -283,11 +315,12 @@ async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not msg or not is_admin(user.id):
         return
     settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "1"}}, upsert=True)
-    settings_col.update_one({"_id": "batch_seq"}, {"$set": {"value": 0}}, upsert=True)
+    if not jobs_col.count_documents({"status": "held"}):
+        settings_col.update_one({"_id": "batch_seq"}, {"$set": {"value": 0}}, upsert=True)
     await msg.reply_text(
         f"📦 {sc('multi link batch mode on')}\n"
         f"• {sc('send links one by one or together')}\n"
-        f"• {sc('finish with /done')}"
+        f"• {sc('processing starts after /done')}"
     )
 
 
@@ -297,8 +330,11 @@ async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not msg or not is_admin(user.id):
         return
     settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "0"}}, upsert=True)
-    pending = jobs_col.count_documents({"type": "batch_link", "status": "pending"})
-    await msg.reply_text(f"✅ {sc('queue locked')}: {pending} {sc('links ready (20s gap)')}")
+    res = jobs_col.update_many({"status": "held"}, {"$set": {"status": "pending", "run_id": uuid.uuid4().hex}})
+    if not res.modified_count:
+        await msg.reply_text(sc("no links in batch"))
+        return
+    await msg.reply_text(f"▶️ {sc('batch started')}: {res.modified_count} {sc('links')}")
 
 
 async def clearqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -306,8 +342,30 @@ async def clearqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.effective_message
     if not user or not msg or not is_admin(user.id):
         return
-    res = jobs_col.delete_many({"type": "batch_link", "status": "pending"})
+    settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "0"}}, upsert=True)
+    res = jobs_col.delete_many({"type": "batch_link", "status": {"$in": ["pending", "held"]}})
     await msg.reply_text(f"🗑 {sc('cleared pending jobs')}: {res.deleted_count}")
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    res = jobs_col.update_one({"type": "batch_link", "status": "running"}, {"$set": {"cancel": True}})
+    await msg.reply_text(sc("cancelling current link" if res.modified_count else "nothing is running"))
+
+
+async def retry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    res = jobs_col.update_many(
+        {"type": "batch_link", "status": "failed"},
+        {"$set": {"status": "pending", "cancel": False, "run_id": uuid.uuid4().hex}},
+    )
+    await msg.reply_text(f"🔁 {sc('requeued failed links')}: {res.modified_count}")
 
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -319,14 +377,15 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     tgt = (settings_col.find_one({"_id": "target_chat_id"}) or {}).get("value", "not set")
     top = (settings_col.find_one({"_id": "target_topic_id"}) or {}).get("value", "not set")
     has_sess = bool(settings_col.find_one({"_id": "session_string"}))
-    pending = jobs_col.count_documents({"status": "pending"})
+    count = {k: jobs_col.count_documents({"type": "batch_link", "status": k})
+             for k in ("held", "pending", "running", "done", "failed")}
     await msg.reply_text(
         f"📊 {sc('system status')}\n"
         f"• {sc('session in db')}: {sc(str(has_sess))}\n"
         f"• {sc('source bot')}: @{src}\n"
         f"• {sc('target chat')}: {tgt}\n"
         f"• {sc('active topic')}: {top}\n"
-        f"• {sc('pending jobs')}: {pending}",
+        + "\n".join(f"• {sc(k)}: {v}" for k, v in count.items()),
         reply_markup=change_topic_keyboard(),
     )
 
@@ -366,13 +425,16 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not user or not msg or not is_admin(user.id):
         return
 
-    text = (msg.text or msg.caption or "").strip()
+    text = message_text(msg)
 
     awaiting_doc = settings_col.find_one({"_id": f"awaiting_topic:{user.id}"})
+    if awaiting_doc and extract_all_links(text):
+        settings_col.delete_one({"_id": f"awaiting_topic:{user.id}"})
+        awaiting_doc = None
     if awaiting_doc and awaiting_doc.get("value") == "1":
         raw_val = text.lower()
         topic_id: Optional[int] = None
-        if raw_val.lstrip("-").isdigit():
+        if raw_val.isdigit():
             topic_id = int(raw_val)
         else:
             preset = presets_col.find_one({"_id": raw_val})
@@ -397,7 +459,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except Exception:
             pass
 
-        await msg.reply_text(
+        await context.bot.send_message(
+            msg.chat_id,
             f"✅ {sc('topic changed')}: {old_topic} → {topic_id}",
             reply_markup=change_topic_keyboard(),
         )
@@ -421,6 +484,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     now = datetime.now(timezone.utc)
 
     queued_items = []
+    run_id = uuid.uuid4().hex
     skipped = 0
 
     for idx, (bot_username, payload, t_override) in enumerate(links):
@@ -442,7 +506,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "requester_chat_id": chat_id,
             "batch_seq": seq,
             "cooldown_after_sec": 20,
-            "status": "pending",
+            "status": "held" if collect_active else "pending",
+            "run_id": run_id,
             "created_at": now + timedelta(milliseconds=idx),
         })
         queued_items.append(f"{seq or '•'}. @{chosen_bot} → {sc('topic')} {final_topic}")
@@ -460,12 +525,24 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    print(f"Controller bot error: {context.error}")
+    print(f"Controller bot error: {context.error!r}")
+    if isinstance(update, Update) and update.effective_chat and is_admin(getattr(update.effective_user, "id", None)):
+        await context.bot.send_message(update.effective_chat.id, f"❌ {sc('error')}: {context.error}")
+
+
+async def set_menu(app: Application) -> None:
+    await app.bot.set_my_commands([BotCommand(c, d) for c, d in (
+        ("start", "Help"), ("batch", "Start collecting links"), ("done", "Run the batch"),
+        ("status", "Show status"), ("cancel", "Cancel current link"), ("retry", "Retry failed links"),
+        ("clearqueue", "Clear queue"), ("setbot", "Set source bot"), ("settopic", "Set group and topic"),
+        ("topic", "Change topic"), ("savetopic", "Save topic preset"), ("usetopic", "Use preset"),
+        ("topics", "List presets"), ("setstring", "Set session string"),
+    )])
 
 
 def build_controller_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("start", start_cmd, filters=~filters.Regex(r"^/start(@\w+)?\s")))
     app.add_handler(CommandHandler("setbot", setbot))
     app.add_handler(CommandHandler("settopic", settopic))
     app.add_handler(CommandHandler("topic", change_topic_cmd))
@@ -478,9 +555,11 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("clearqueue", clearqueue_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("retry", retry_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(
-        MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_link)
+        MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.CAPTION) & (~filters.COMMAND | filters.Regex(r"^/start")), handle_link)
     )
     app.add_error_handler(error_handler)
     return app

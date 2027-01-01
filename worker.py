@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import os
 import re
 import time
@@ -17,6 +18,7 @@ MONGO_URI = os.environ["MONGO_URI"]
 DB_NAME = os.environ.get("MONGO_DB", "tg_batch_forwarder")
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("IDLE_TIMEOUT_SEC", "20"))
+FIRST_FILE_TIMEOUT_SEC = float(os.environ.get("FIRST_FILE_TIMEOUT_SEC", "60"))
 MAX_BATCH_WAIT_SEC = float(os.environ.get("MAX_BATCH_WAIT_SEC", "600"))
 PROGRESS_EDIT_INTERVAL_SEC = float(os.environ.get("PROGRESS_EDIT_INTERVAL_SEC", "2.5"))
 
@@ -33,7 +35,9 @@ SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 
 
 def sc(text: str) -> str:
-    return text.translate(SMALL_CAPS_MAP)
+    # /commands and @usernames must stay normal or Telegram cannot tap them
+    parts = re.split(r"([/@][A-Za-z0-9_]+)", text)
+    return "".join(p if i % 2 else p.translate(SMALL_CAPS_MAP) for i, p in enumerate(parts))
 
 
 def make_bar(current: int, total: int, width: int = 12) -> str:
@@ -60,12 +64,11 @@ CHANGE_TOPIC_MARKUP = {
 async def tg_post(method: str, payload: dict, retries: int = 3) -> dict:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     timeout = aiohttp.ClientTimeout(total=15.0, connect=8.0)
-    connector = aiohttp.TCPConnector(force_close=True, enable_cleanup_closed=True)
     last_exc = None
 
     for attempt in range(1, retries + 1):
         try:
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(url, json=payload) as resp:
                     return await resp.json()
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -102,6 +105,8 @@ async def upsert_live_status(
         desc = (res.get("description") or "").lower()
         if "message is not modified" in desc:
             return message_id
+        if res.get("error_code") == 429 or "error" in res:
+            return message_id  # temporary: keep the same progress message
         await delete_msg(chat_id, message_id)
 
     payload = {"chat_id": chat_id, "text": text}
@@ -148,12 +153,11 @@ class BatchWorker:
                 return
 
             text = (msg.text or msg.caption or "").strip()
+            # a notice may come before or on the files, so only flag it
             if DELETE_NOTICE_RE.search(text):
-                self.active_job["stop_reason"] = "delete_notice"
-                self.batch_done_event.set()
-                return
+                self.active_job["notice"] = True
 
-            if msg.media:
+            if msg.media and "WEB_PAGE" not in str(msg.media):
                 self.batch_ids.append(msg.id)
                 self.last_file_at = time.monotonic()
 
@@ -185,60 +189,93 @@ class BatchWorker:
 
     async def run_loop(self) -> None:
         await forwarded_col.create_index([("chat_id", 1), ("msg_id", 1)], unique=True)
-        await self.start()
+        await jobs_col.update_many(
+            {"type": "batch_link", "status": "running"},
+            {"$set": {"status": "failed", "error": "interrupted by restart"}},
+        )
+        await jobs_col.update_many({"type": "set_session", "status": "running"}, {"$set": {"status": "pending"}})
+        try:
+            await self.start()
+        except Exception as exc:
+            print(f"Session login failed, use /setstring: {exc}")
 
         while True:
-            job = await jobs_col.find_one_and_update(
-                {"status": "pending"},
-                {"$set": {"status": "running"}},
-                sort=[("created_at", 1)],
-            )
-            if not job:
-                await asyncio.sleep(2)
-                continue
-
-            req_chat = job.get("requester_chat_id")
             try:
-                if job["type"] == "set_session":
-                    info = await self.switch_session(job["session_string"])
-                    await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}})
-                    if req_chat:
-                        await upsert_live_status(req_chat, f"✅ {sc('session active')}: {info}")
-
-                elif job["type"] == "batch_link":
-                    await self._process_batch_job(job)
-                    await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}})
-
-                    next_pending = await jobs_col.find_one({"type": "batch_link", "status": "pending"})
-                    if next_pending and req_chat:
-                        gap = int(job.get("cooldown_after_sec", 20))
-                        msg_id = self.last_status_msg_id
-                        last_txt: Optional[str] = None
-                        for rem in range(gap, 0, -2):
-                            bar = make_bar(gap - rem, gap, width=12)
-                            txt = (
-                                f"{self.next_spinner()} {sc('cooldown next link')}\n"
-                                f"[{bar}] {rem}s {sc('left')}"
-                            )
-                            msg_id = await upsert_live_status(req_chat, txt, msg_id, True, last_txt)
-                            last_txt = txt
-                            await asyncio.sleep(min(2, rem))
-                        self.last_status_msg_id = msg_id
-
+                await self._run_one()
             except Exception as exc:
-                await jobs_col.update_one(
-                    {"_id": job["_id"]},
-                    {"$set": {"status": "failed", "error": str(exc)}},
-                )
-                if req_chat:
-                    await upsert_live_status(
-                        req_chat,
-                        f"❌ {sc('job failed')}: {exc}",
-                        self.last_status_msg_id,
-                        with_button=True,
-                    )
+                print(f"Worker loop error: {exc!r}")
+                await asyncio.sleep(5)
 
-    async def _process_batch_job(self, job: Dict) -> None:
+    async def _run_one(self) -> None:
+        # without a login, leave links queued instead of failing them all
+        query = {"status": "pending"}
+        if self.client is None:
+            query["type"] = "set_session"
+        job = await jobs_col.find_one_and_update(query, {"$set": {"status": "running"}}, sort=[("created_at", 1)])
+        if not job:
+            await asyncio.sleep(2)
+            return
+        req_chat = job.get("requester_chat_id")
+        try:
+            if job["type"] == "set_session":
+                info = await self.switch_session(job["session_string"])
+                await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}, "$unset": {"session_string": ""}})
+                if req_chat:
+                    await upsert_live_status(req_chat, f"✅ {sc('session active')}: {info}")
+                return
+
+            status = await self._process_batch_job(job)
+            await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": status}})
+            if await jobs_col.find_one({"type": "batch_link", "status": "pending"}):
+                gap = int(job.get("cooldown_after_sec", 20))
+                for rem in range(gap, 0, -3):
+                    if req_chat:
+                        self.last_status_msg_id = await upsert_live_status(
+                            req_chat,
+                            f"{self.next_spinner()} {sc('cooldown next link')}\n"
+                            f"[{make_bar(gap - rem, gap)}] {rem}s {sc('left')}\n"
+                            f"{await self.overall(job)}",
+                            self.last_status_msg_id,
+                        )
+                    await asyncio.sleep(min(3, rem))
+            else:
+                self.last_status_msg_id = None  # next run gets a fresh message
+        except FloodWait as fw:
+            await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "pending"}})
+            await asyncio.sleep(fw.value + 2)
+        except Exception as exc:
+            await jobs_col.update_one(
+                {"_id": job["_id"]},
+                {"$set": {"status": "failed", "error": str(exc)}, "$unset": {"session_string": ""}},
+            )
+            self.active_job = None
+            if req_chat:
+                await upsert_live_status(req_chat, f"❌ {sc('job failed')}: {exc}\n• /retry", self.last_status_msg_id)
+            self.last_status_msg_id = None
+
+    async def overall(self, job: Dict) -> str:
+        q = {"type": "batch_link", "run_id": job.get("run_id")}
+        total = await jobs_col.count_documents(q)
+        finished = await jobs_col.count_documents({**q, "status": {"$in": ["done", "failed", "cancelled"]}})
+        files = 0
+        async for j in jobs_col.find(q):
+            files += j.get("sent", 0)
+        return f"📦 [{make_bar(finished, total)}] {finished}/{total} {sc('links')} | {files} {sc('files')}"
+
+    async def cancelled(self, job: Dict) -> bool:
+        doc = await jobs_col.find_one({"_id": job["_id"]})
+        return bool(doc and doc.get("cancel"))
+
+    async def forward(self, chat_id: int, from_id: int, ids: List[int], topic_id: int) -> None:
+        kwargs = {}
+        if topic_id:
+            params = inspect.signature(self.client.forward_messages).parameters
+            if "message_thread_id" not in params:
+                raise RuntimeError("Installed pyrofork cannot forward into topics")
+            kwargs["message_thread_id"] = topic_id
+        await self.client.forward_messages(chat_id=chat_id, from_chat_id=from_id, message_ids=ids, **kwargs)
+
+    async def _process_batch_job(self, job: Dict) -> str:
         if self.client is None:
             raise RuntimeError("Session not logged in. Use /setstring first.")
 
@@ -284,7 +321,16 @@ class BatchWorker:
             idle_elapsed = now - self.last_file_at
             idle_left = max(0.0, IDLE_TIMEOUT_SEC - idle_elapsed)
 
-            if count > 0 and idle_elapsed >= IDLE_TIMEOUT_SEC:
+            if await self.cancelled(job):
+                self.active_job["stop_reason"] = "cancelled"
+                break
+
+            if count == 0 and (now - started_at) >= FIRST_FILE_TIMEOUT_SEC:
+                self.active_job["stop_reason"] = "no_files"
+                break
+
+            limit = 3 if self.active_job.get("notice") else IDLE_TIMEOUT_SEC
+            if count > 0 and idle_elapsed >= limit:
                 self.active_job["stop_reason"] = f"idle_{int(IDLE_TIMEOUT_SEC)}s"
                 break
 
@@ -298,7 +344,8 @@ class BatchWorker:
                     f"{self.next_spinner()} {prefix}{sc('counting')} @{source_bot}\n"
                     f"[{idle_bar}] {idle_left:.1f}s\n"
                     f"• {sc('files')}: {count}\n"
-                    f"• {sc('topic')}: {topic_id}"
+                    f"• {sc('topic')}: {topic_id}\n"
+                    f"{await self.overall(job)}"
                 )
                 status_msg_id = await upsert_live_status(req_chat, txt, status_msg_id, True, last_txt)
                 last_txt = txt
@@ -307,7 +354,7 @@ class BatchWorker:
             await asyncio.sleep(0.5)
 
         stop_reason = (self.active_job or {}).get("stop_reason", "done")
-        msg_ids = list(self.batch_ids)
+        msg_ids = sorted(self.batch_ids)
         self.active_job = None
         self.batch_ids = []
 
@@ -320,6 +367,9 @@ class BatchWorker:
         total_pending = len(pending)
         sent = 0
         failed_chunks = 0
+        if stop_reason == "cancelled":
+            pending = []
+            total_pending = 0
         last_error = ""
 
         if req_chat:
@@ -332,15 +382,14 @@ class BatchWorker:
             last_txt = txt
 
         async with self.lock:
-            for i in range(0, total_pending, 20):
+            i = 0
+            while i < total_pending:
+                if await self.cancelled(job):
+                    stop_reason = "cancelled"
+                    break
                 chunk = pending[i : i + 20]
                 try:
-                    await self.client.forward_messages(
-                        chat_id=target_chat_id,
-                        from_chat_id=peer.id,
-                        message_ids=chunk,
-                        message_thread_id=topic_id,
-                    )
+                    await self.forward(target_chat_id, peer.id, chunk, topic_id)
                     for mid in chunk:
                         await forwarded_col.update_one(
                             {"chat_id": peer.id, "msg_id": mid},
@@ -348,12 +397,15 @@ class BatchWorker:
                             upsert=True,
                         )
                     sent += len(chunk)
+                    i += 20
+                    await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"sent": sent}})
                     if req_chat:
                         pct = int((sent / max(total_pending, 1)) * 100)
                         txt = (
                             f"{self.next_spinner()} {prefix}{sc('forwarding')} → {sc('topic')} {topic_id}\n"
                             f"[{make_bar(sent, max(total_pending, 1), 12)}] {pct}%\n"
-                            f"• {sc('sent')}: {sent}/{total_pending}"
+                            f"• {sc('sent')}: {sent}/{total_pending}\n"
+                            f"{await self.overall(job)}"
                         )
                         status_msg_id = await upsert_live_status(req_chat, txt, status_msg_id, True, last_txt)
                         last_txt = txt
@@ -373,14 +425,24 @@ class BatchWorker:
                     print(f"Forward error ({chunk}): {exc}")
                     break
 
+        if stop_reason == "cancelled":
+            status = "cancelled"
+        elif failed_chunks or stop_reason == "no_files":
+            status = "failed"
+        else:
+            status = "done"
+        await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": status}})
+
         if req_chat:
             summary = (
-                f"🏁 {prefix}{sc('completed')} → {sc('topic')} {topic_id}\n"
+                f"{'🏁' if status == 'done' else '⚠️'} {prefix}{sc(status)} → {sc('topic')} {topic_id}\n"
                 f"[{make_bar(sent, max(total_pending, 1), 12)}] {sent}/{total_pending}\n"
                 f"• {sc('counted')}: {len(msg_ids)}\n"
                 f"• {sc('reason')}: {sc(stop_reason)}"
             )
             if failed_chunks:
                 summary += f"\n• {sc('error')}: {last_error}"
+            summary += "\n" + await self.overall(job)
             status_msg_id = await upsert_live_status(req_chat, summary, status_msg_id, True, last_txt)
             self.last_status_msg_id = status_msg_id
+        return status
