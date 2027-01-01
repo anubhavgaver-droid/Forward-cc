@@ -69,6 +69,17 @@ def is_admin(uid: Optional[int]) -> bool:
     return bool(uid) and uid in ADMIN_IDS
 
 
+def find_urls(node) -> List[str]:
+    """Walk raw JSON and return every link, in order."""
+    if isinstance(node, str):
+        return [node] if node.startswith(("http", "tg://", "t.me/")) else []
+    if isinstance(node, dict):
+        node = list(node.values())
+    if isinstance(node, (list, tuple)):
+        return [u for child in node for u in find_urls(child)]
+    return []
+
+
 def message_text(msg) -> str:
     """Text/caption plus hidden hyperlinks and inline button URLs."""
     parts = [msg.text or msg.caption or ""]
@@ -77,6 +88,8 @@ def message_text(msg) -> str:
             parts.append(e.url)
     if msg.reply_markup:
         parts += [b.url for row in msg.reply_markup.inline_keyboard for b in row if b.url]
+    # PTB 21.7 predates rich messages, so the raw field lands in api_kwargs
+    parts += find_urls((msg.api_kwargs or {}).get("rich_message"))
     return "\n".join(parts).strip()
 
 
@@ -559,7 +572,7 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("retry", retry_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(
-        MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.CAPTION) & (~filters.COMMAND | filters.Regex(r"^/start")), handle_link)
+        MessageHandler(filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE & (~filters.COMMAND | filters.Regex(r"^/start")), handle_link)
     )
     app.add_error_handler(error_handler)
     return app
