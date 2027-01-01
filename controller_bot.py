@@ -95,22 +95,20 @@ def rich_buttons(node):
             yield from rich_buttons(child)
 
 
-def range_urls(msg, first: int, last: Optional[int]) -> Tuple[List[str], int]:
-    """URLs of range buttons overlapping first..last, plus how many range buttons exist."""
+def button_ranges(msg) -> List[Tuple[str, int, int]]:
+    """(url, first_episode, last_episode) for every button labelled like 'Ep 401-450'."""
     buttons = []
     if msg.reply_markup:
         buttons = [(b.text, b.url) for row in msg.reply_markup.inline_keyboard for b in row if b.url]
     buttons += list(rich_buttons((msg.api_kwargs or {}).get("rich_message")))
-    picked, total = [], 0
-    for label, url in buttons:
-        match = RANGE_RE.search(label)
-        if not match:
-            continue
-        total += 1
-        low, high = int(match.group(1)), int(match.group(2))
-        if high >= first and (last is None or low <= last):
-            picked.append(url)
-    return picked, total
+    matches = ((url, RANGE_RE.search(label)) for label, url in buttons)
+    return [(url, int(m.group(1)), int(m.group(2))) for url, m in matches if m]
+
+
+def range_urls(msg, first: int, last: Optional[int]) -> Tuple[List[str], int]:
+    """URLs of range buttons overlapping first..last, plus how many range buttons exist."""
+    found = button_ranges(msg)
+    return [u for u, low, high in found if high >= first and (last is None or low <= last)], len(found)
 
 
 async def from_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -131,6 +129,20 @@ async def from_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     last = int(args[1]) if len(args) == 2 else None
     if last is not None and last < first:
         await msg.reply_text(sc("end number must be bigger than start"))
+        return
+    # links already queued (before /done, or waiting their turn) are trimmed right away
+    waiting = {"type": "batch_link", "status": {"$in": ["held", "pending"]}, "ep_high": {"$ne": None}}
+    if jobs_col.count_documents(waiting):
+        outside = [{"ep_high": {"$lt": first}}]
+        if last is not None:
+            outside.append({"ep_low": {"$gt": last}})
+        removed = jobs_col.delete_many({**waiting, "$or": outside}).deleted_count
+        jobs_col.update_many(
+            {"type": "batch_link", "status": "running", "$or": outside}, {"$set": {"cancel": True}}
+        )
+        left = jobs_col.count_documents(waiting)
+        settings_col.delete_one({"_id": key})
+        await msg.reply_text(f"🎯 {sc('removed')}: {removed} | {sc('left')}: {left}. {sc('held links start on /done')}")
         return
     settings_col.update_one({"_id": key}, {"$set": {"first": first, "last": last}}, upsert=True)
     await msg.reply_text(f"🎯 {sc('from')} {first}{f' → {last}' if last else ''}. {sc('now forward the button message')}")
@@ -562,6 +574,11 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = update.effective_chat.id if update.effective_chat else user.id
     now = datetime.now(timezone.utc)
 
+    ranges = {}
+    for url, low, high in button_ranges(msg):
+        for _, payload, _ in extract_all_links(url):
+            ranges[payload] = (low, high)
+
     queued_items = []
     run_id = uuid.uuid4().hex
     skipped = 0
@@ -587,6 +604,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "cooldown_after_sec": 20,
             "status": "held" if collect_active else "pending",
             "run_id": run_id,
+            "ep_low": ranges.get(payload, (None, None))[0],
+            "ep_high": ranges.get(payload, (None, None))[1],
             "created_at": now + timedelta(milliseconds=idx),
         })
         queued_items.append(f"{seq or '•'}. @{chosen_bot} → {sc('topic')} {final_topic}")
