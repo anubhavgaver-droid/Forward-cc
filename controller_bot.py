@@ -80,6 +80,62 @@ def find_urls(node) -> List[str]:
     return []
 
 
+RANGE_RE = re.compile(r"(\d+)\s*(?:-|–|—|to)\s*(\d+)", re.IGNORECASE)
+
+
+def rich_buttons(node):
+    """Yield (label, url) for every button-like object in rich message JSON."""
+    if isinstance(node, dict):
+        if isinstance(node.get("url"), str) and "text" in node:
+            label = node["text"]
+            yield (label if isinstance(label, str) else str(label)), node["url"]
+        node = list(node.values())
+    if isinstance(node, (list, tuple)):
+        for child in node:
+            yield from rich_buttons(child)
+
+
+def range_urls(msg, first: int, last: Optional[int]) -> Tuple[List[str], int]:
+    """URLs of range buttons overlapping first..last, plus how many range buttons exist."""
+    buttons = []
+    if msg.reply_markup:
+        buttons = [(b.text, b.url) for row in msg.reply_markup.inline_keyboard for b in row if b.url]
+    buttons += list(rich_buttons((msg.api_kwargs or {}).get("rich_message")))
+    picked, total = [], 0
+    for label, url in buttons:
+        match = RANGE_RE.search(label)
+        if not match:
+            continue
+        total += 1
+        low, high = int(match.group(1)), int(match.group(2))
+        if high >= first and (last is None or low <= last):
+            picked.append(url)
+    return picked, total
+
+
+async def from_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    key = f"from:{user.id}"
+    args = context.args or []
+    if args == ["off"]:
+        settings_col.delete_one({"_id": key})
+        await msg.reply_text(sc("range filter off"))
+        return
+    if not 1 <= len(args) <= 2 or not all(a.isdigit() for a in args):
+        await msg.reply_text(sc("usage: /from 401  |  /from 401 600  |  /from off"))
+        return
+    first = int(args[0])
+    last = int(args[1]) if len(args) == 2 else None
+    if last is not None and last < first:
+        await msg.reply_text(sc("end number must be bigger than start"))
+        return
+    settings_col.update_one({"_id": key}, {"$set": {"first": first, "last": last}}, upsert=True)
+    await msg.reply_text(f"🎯 {sc('from')} {first}{f' → {last}' if last else ''}. {sc('now forward the button message')}")
+
+
 def message_text(msg) -> str:
     """Text/caption plus hidden hyperlinks and inline button URLs."""
     parts = [msg.text or msg.caption or ""]
@@ -169,6 +225,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• /usetopic <name>  |  /topics\n"
         f"• /setstring <session_string>\n"
         f"• /batch  |  /done  |  /clearqueue\n"
+        f"• /from 401  |  /from 401 600  |  /from off\n"
         f"• /status  |  /cancel  |  /retry\n"
         f"• {sc('inline topic override')}: <link> @t105",
         reply_markup=change_topic_keyboard(),
@@ -479,6 +536,15 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    wanted = settings_col.find_one({"_id": f"from:{user.id}"})
+    if wanted:
+        urls, total = range_urls(msg, wanted["first"], wanted.get("last"))
+        if not urls:
+            why = "no button in that range" if total else "no range buttons in this message"
+            await msg.reply_text(f"❌ {sc(why)}. /from off")
+            return
+        text = "\n".join(urls)
+
     links = extract_all_links(text)
     if not links:
         return
@@ -529,6 +595,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(f"❌ {sc('no bot found in link and /setbot not set')}")
         return
 
+    if wanted:
+        settings_col.delete_one({"_id": f"from:{user.id}"})  # one-time filter
     reply = f"📥 {sc('queued')} ({len(queued_items)}):\n" + "\n".join(queued_items[:15])
     if len(queued_items) > 15:
         reply += f"\n...+{len(queued_items) - 15} {sc('more')}"
@@ -545,7 +613,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def set_menu(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in (
-        ("start", "Help"), ("batch", "Start collecting links"), ("done", "Run the batch"),
+        ("start", "Help"), ("batch", "Start collecting links"), ("from", "Start from episode, e.g. /from 401"), ("done", "Run the batch"),
         ("status", "Show status"), ("cancel", "Cancel current link"), ("retry", "Retry failed links"),
         ("clearqueue", "Clear queue"), ("setbot", "Set source bot"), ("settopic", "Set group and topic"),
         ("topic", "Change topic"), ("savetopic", "Save topic preset"), ("usetopic", "Use preset"),
@@ -570,6 +638,7 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("retry", retry_cmd))
+    app.add_handler(CommandHandler("from", from_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE & (~filters.COMMAND | filters.Regex(r"^/start")), handle_link)
