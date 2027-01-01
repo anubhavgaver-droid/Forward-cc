@@ -18,12 +18,32 @@ DB_NAME = os.environ.get("MONGO_DB", "tg_batch_forwarder")
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("IDLE_TIMEOUT_SEC", "20"))
 MAX_BATCH_WAIT_SEC = float(os.environ.get("MAX_BATCH_WAIT_SEC", "600"))
-PROGRESS_EDIT_INTERVAL_SEC = float(os.environ.get("PROGRESS_EDIT_INTERVAL_SEC", "3.0"))
+PROGRESS_EDIT_INTERVAL_SEC = float(os.environ.get("PROGRESS_EDIT_INTERVAL_SEC", "2.5"))
 
 DELETE_NOTICE_RE = re.compile(
     r"(these\s+files?\s+will\s+be\s+deleted|deleted\s+in\s+(5|five)\s*min)",
     re.IGNORECASE,
 )
+
+SMALL_CAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+)
+
+SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+def sc(text: str) -> str:
+    return text.translate(SMALL_CAPS_MAP)
+
+
+def make_bar(current: int, total: int, width: int = 12) -> str:
+    if total <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, current / total))
+    filled = int(round(ratio * width))
+    return ("█" * filled) + ("░" * (width - filled))
+
 
 mongo = AsyncIOMotorClient(MONGO_URI)
 db = mongo[DB_NAME]
@@ -66,6 +86,12 @@ class BatchWorker:
         self.last_file_at: float = 0.0
         self.batch_done_event = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.spin_idx = 0
+
+    def next_spinner(self) -> str:
+        frame = SPINNER_FRAMES[self.spin_idx % len(SPINNER_FRAMES)]
+        self.spin_idx += 1
+        return frame
 
     async def build_client(self, session_string: str) -> Client:
         client = Client(
@@ -141,7 +167,7 @@ class BatchWorker:
                     info = await self.switch_session(job["session_string"])
                     await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}})
                     if req_chat:
-                        await send_status(req_chat, f"✅ Session active: {info}")
+                        await send_status(req_chat, f"✅ {sc('session active')}: {info}")
 
                 elif job["type"] == "batch_link":
                     await self._process_batch_job(job)
@@ -150,9 +176,15 @@ class BatchWorker:
                     next_pending = await jobs_col.find_one({"type": "batch_link", "status": "pending"})
                     if next_pending:
                         gap = int(job.get("cooldown_after_sec", 20))
-                        if req_chat:
-                            await send_status(req_chat, f"⏸ अगली link {gap}s बाद शुरू होगी...")
-                        await asyncio.sleep(gap)
+                        for rem in range(gap, 0, -5):
+                            bar = make_bar(gap - rem, gap, width=10)
+                            if req_chat:
+                                await send_status(
+                                    req_chat,
+                                    f"{self.next_spinner()} {sc('cooldown next link')}\n"
+                                    f"[{bar}] {rem}s {sc('left')}",
+                                )
+                            await asyncio.sleep(min(5, rem))
 
             except Exception as exc:
                 await jobs_col.update_one(
@@ -160,7 +192,7 @@ class BatchWorker:
                     {"$set": {"status": "failed", "error": str(exc)}},
                 )
                 if req_chat:
-                    await send_status(req_chat, f"❌ Job failed: {exc}")
+                    await send_status(req_chat, f"❌ {sc('job failed')}: {exc}")
 
     async def _process_batch_job(self, job: Dict) -> None:
         if self.client is None:
@@ -185,7 +217,9 @@ class BatchWorker:
         if req_chat:
             status_msg_id = await send_status(
                 req_chat,
-                f"🚀 {prefix}@{source_bot} को trigger भेजा गया (`{payload}`)\n⏳ Files count: 0 | Idle limit: {int(IDLE_TIMEOUT_SEC)}s",
+                f"{self.next_spinner()} {prefix}{sc('triggering')} @{source_bot}\n"
+                f"[{make_bar(0, 1, 12)}] {sc('waiting for files')}\n"
+                f"• {sc('topic')}: {topic_id} | {sc('idle')}: {int(IDLE_TIMEOUT_SEC)}s",
             )
 
         await self.client.send_message(peer.id, f"/start {payload}")
@@ -194,9 +228,10 @@ class BatchWorker:
         while not self.batch_done_event.is_set():
             now = time.monotonic()
             count = len(self.batch_ids)
-            idle_left = max(0.0, IDLE_TIMEOUT_SEC - (now - self.last_file_at))
+            idle_elapsed = now - self.last_file_at
+            idle_left = max(0.0, IDLE_TIMEOUT_SEC - idle_elapsed)
 
-            if count > 0 and (now - self.last_file_at) >= IDLE_TIMEOUT_SEC:
+            if count > 0 and idle_elapsed >= IDLE_TIMEOUT_SEC:
                 self.active_job["stop_reason"] = f"idle_{int(IDLE_TIMEOUT_SEC)}s"
                 break
 
@@ -205,11 +240,13 @@ class BatchWorker:
                 break
 
             if req_chat and (now - last_edit_at) >= PROGRESS_EDIT_INTERVAL_SEC:
+                idle_bar = make_bar(int(IDLE_TIMEOUT_SEC - idle_left), int(IDLE_TIMEOUT_SEC), 12)
                 status_msg_id = await send_status(
                     req_chat,
-                    f"📥 {prefix}Counting from @{source_bot}...\n"
-                    f"• Counted: {count}\n"
-                    f"• Idle timer: {idle_left:.1f}s / {int(IDLE_TIMEOUT_SEC)}s",
+                    f"{self.next_spinner()} {prefix}{sc('counting')} @{source_bot}\n"
+                    f"[{idle_bar}] {idle_left:.1f}s\n"
+                    f"• {sc('files')}: {count}\n"
+                    f"• {sc('topic')}: {topic_id}",
                     status_msg_id,
                 )
                 last_edit_at = now
@@ -221,25 +258,28 @@ class BatchWorker:
         self.active_job = None
         self.batch_ids = []
 
-        if req_chat:
-            status_msg_id = await send_status(
-                req_chat,
-                f"✅ {prefix}Batch closed ({stop_reason})\n• Total counted: {len(msg_ids)}\n• Forwarding → topic {topic_id}...",
-                status_msg_id,
-            )
-
         pending = []
         for mid in msg_ids:
             exists = await forwarded_col.find_one({"chat_id": peer.id, "msg_id": mid})
             if not exists:
                 pending.append(mid)
 
+        total_pending = len(pending)
         sent = 0
         failed_chunks = 0
         last_error = ""
 
+        if req_chat:
+            status_msg_id = await send_status(
+                req_chat,
+                f"{self.next_spinner()} {prefix}{sc('forwarding')} → {sc('topic')} {topic_id}\n"
+                f"[{make_bar(0, max(total_pending, 1), 12)}] 0/{total_pending}\n"
+                f"• {sc('counted')}: {len(msg_ids)} | {sc('stop')}: {sc(stop_reason)}",
+                status_msg_id,
+            )
+
         async with self.lock:
-            for i in range(0, len(pending), 20):
+            for i in range(0, total_pending, 20):
                 chunk = pending[i : i + 20]
                 try:
                     await self.client.forward_messages(
@@ -256,11 +296,12 @@ class BatchWorker:
                         )
                     sent += len(chunk)
                     if req_chat:
+                        pct = int((sent / max(total_pending, 1)) * 100)
                         status_msg_id = await send_status(
                             req_chat,
-                            f"📤 {prefix}Forwarding to topic {topic_id}...\n"
-                            f"• Counted: {len(msg_ids)}\n"
-                            f"• Forwarded: {sent}/{len(pending)}",
+                            f"{self.next_spinner()} {prefix}{sc('forwarding')} → {sc('topic')} {topic_id}\n"
+                            f"[{make_bar(sent, max(total_pending, 1), 12)}] {pct}%\n"
+                            f"• {sc('sent')}: {sent}/{total_pending}",
                             status_msg_id,
                         )
                     await asyncio.sleep(2.5)
@@ -268,7 +309,8 @@ class BatchWorker:
                     if req_chat:
                         status_msg_id = await send_status(
                             req_chat,
-                            f"⏸ FloodWait {fw.value}s... ({sent}/{len(pending)} done)",
+                            f"⏸ {sc('floodwait')} {fw.value}s\n"
+                            f"[{make_bar(sent, max(total_pending, 1), 12)}] {sent}/{total_pending}",
                             status_msg_id,
                         )
                     await asyncio.sleep(fw.value + 2)
@@ -280,11 +322,11 @@ class BatchWorker:
 
         if req_chat:
             summary = (
-                f"🏁 {prefix}Done (@{source_bot} → topic {topic_id})\n"
-                f"• Stop reason: {stop_reason}\n"
-                f"• Counted: {len(msg_ids)}\n"
-                f"• Forwarded: {sent}"
+                f"🏁 {prefix}{sc('completed')} → {sc('topic')} {topic_id}\n"
+                f"[{make_bar(sent, max(total_pending, 1), 12)}] {sent}/{total_pending}\n"
+                f"• {sc('counted')}: {len(msg_ids)}\n"
+                f"• {sc('reason')}: {sc(stop_reason)}"
             )
             if failed_chunks:
-                summary += f"\n• Error: {last_error}"
+                summary += f"\n• {sc('error')}: {last_error}"
             await send_status(req_chat, summary, status_msg_id)
