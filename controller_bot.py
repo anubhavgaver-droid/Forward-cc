@@ -17,6 +17,17 @@ mongo = MongoClient(MONGO_URI)
 db = mongo[DB_NAME]
 settings_col = db["settings"]
 jobs_col = db["jobs"]
+presets_col = db["topic_presets"]
+
+SMALL_CAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+)
+
+
+def sc(text: str) -> str:
+    return text.translate(SMALL_CAPS_MAP)
+
 
 DEEP_LINK_PATTERNS = [
     re.compile(
@@ -35,14 +46,19 @@ DEEP_LINK_PATTERNS = [
     ),
 ]
 
+INLINE_TOPIC_RE = re.compile(r"@t(\d+)\b", re.IGNORECASE)
+
 
 def is_admin(uid: Optional[int]) -> bool:
     return bool(uid) and (not ADMIN_IDS or uid in ADMIN_IDS)
 
 
-def extract_all_links(text: str) -> List[Tuple[Optional[str], str]]:
-    found: List[Tuple[Optional[str], str]] = []
+def extract_all_links(text: str) -> List[Tuple[Optional[str], str, Optional[int]]]:
+    found: List[Tuple[Optional[str], str, Optional[int]]] = []
     seen = set()
+
+    inline_topic_match = INLINE_TOPIC_RE.search(text)
+    msg_topic_override = int(inline_topic_match.group(1)) if inline_topic_match else None
 
     for pattern in DEEP_LINK_PATTERNS[:2]:
         for match in pattern.finditer(text):
@@ -51,7 +67,7 @@ def extract_all_links(text: str) -> List[Tuple[Optional[str], str]]:
             key = (bot_username.lower(), payload)
             if payload and key not in seen:
                 seen.add(key)
-                found.append((bot_username, payload))
+                found.append((bot_username, payload, msg_topic_override))
 
     for match in DEEP_LINK_PATTERNS[2].finditer(text):
         decoded_url = unquote(match.group(1))
@@ -63,17 +79,20 @@ def extract_all_links(text: str) -> List[Tuple[Optional[str], str]]:
         key = ((bot_username or "").lower(), (payload or "").strip())
         if payload and key not in seen:
             seen.add(key)
-            found.append((bot_username, payload.strip()))
+            found.append((bot_username, payload.strip(), msg_topic_override))
 
     for line in text.splitlines():
         line = line.strip()
         start_match = re.match(r"^/start(?:@[A-Za-z0-9_]+)?\s+(.+)$", line, re.IGNORECASE)
         if start_match:
-            payload = start_match.group(1).strip()
+            raw_payload = start_match.group(1).strip()
+            line_t = INLINE_TOPIC_RE.search(raw_payload)
+            t_override = int(line_t.group(1)) if line_t else msg_topic_override
+            payload = INLINE_TOPIC_RE.sub("", raw_payload).strip()
             key = ("", payload)
             if payload and key not in seen:
                 seen.add(key)
-                found.append((None, payload))
+                found.append((None, payload, t_override))
 
     return found
 
@@ -94,15 +113,16 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not msg or not is_admin(user.id):
         return
     await msg.reply_text(
-        "Commands:\n"
-        "/setbot @Links_123bot\n"
-        "/settopic -1001234567890 42\n"
-        "/setstring <session_string>\n"
-        "/batch — multi-link queue ON\n"
-        "/done — multi-link queue lock\n"
-        "/clearqueue — pending links हटाएं\n"
-        "/status\n"
-        "या सीधे deep link भेजें।"
+        f"⚡ {sc('advance batch controller')}\n"
+        f"• /setbot @Links_123bot\n"
+        f"• /settopic <chat_id> <topic_id>\n"
+        f"• /topic <topic_id>  |  /chtopic <topic_id>\n"
+        f"• /savetopic <name> <topic_id>\n"
+        f"• /usetopic <name>  |  /topics\n"
+        f"• /setstring <session_string>\n"
+        f"• /batch  |  /done  |  /clearqueue\n"
+        f"• /status\n"
+        f"• {sc('inline topic override')}: <link> @t105"
     )
 
 
@@ -112,11 +132,11 @@ async def setbot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not msg or not is_admin(user.id):
         return
     if not context.args:
-        await msg.reply_text("Usage: /setbot @Links_123bot")
+        await msg.reply_text(sc("usage: /setbot @Links_123bot"))
         return
     bot_ref = context.args[0].lstrip("@")
     settings_col.update_one({"_id": "default_source_bot"}, {"$set": {"value": bot_ref}}, upsert=True)
-    await msg.reply_text(f"✅ Default source bot: @{bot_ref}")
+    await msg.reply_text(f"✅ {sc('source bot set')}: @{bot_ref}")
 
 
 async def settopic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -125,12 +145,96 @@ async def settopic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not msg or not is_admin(user.id):
         return
     if len(context.args) < 2:
-        await msg.reply_text("Usage: /settopic -1001234567890 42")
+        await msg.reply_text(sc("usage: /settopic -1001234567890 42"))
         return
     chat_id, topic_id = context.args[0], context.args[1]
     settings_col.update_one({"_id": "target_chat_id"}, {"$set": {"value": chat_id}}, upsert=True)
     settings_col.update_one({"_id": "target_topic_id"}, {"$set": {"value": topic_id}}, upsert=True)
-    await msg.reply_text(f"✅ Target set: {chat_id} → topic {topic_id}")
+    await msg.reply_text(f"✅ {sc('target updated')}: {chat_id} → {sc('topic')} {topic_id}")
+
+
+async def change_topic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """उसी forum group का topic बदलने के लिए (/topic या /chtopic)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await msg.reply_text(sc("usage: /topic <topic_id>"))
+        return
+
+    tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
+    if not tgt_chat:
+        await msg.reply_text(f"❌ {sc('set group first using /settopic <chat_id> <topic_id>')}")
+        return
+
+    new_topic = int(context.args[0])
+    old_topic = (settings_col.find_one({"_id": "target_topic_id"}) or {}).get("value", "none")
+    settings_col.update_one({"_id": "target_topic_id"}, {"$set": {"value": str(new_topic)}}, upsert=True)
+    await msg.reply_text(
+        f"🔀 {sc('topic switched')}\n"
+        f"• {sc('group')}: {tgt_chat['value']}\n"
+        f"• {sc('previous')}: {old_topic} → {sc('current')}: {new_topic}"
+    )
+
+
+async def savetopic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    if len(context.args) < 2 or not context.args[1].isdigit():
+        await msg.reply_text(sc("usage: /savetopic <name> <topic_id>"))
+        return
+    name = context.args[0].lower().strip()
+    topic_id = int(context.args[1])
+    presets_col.update_one({"_id": name}, {"$set": {"topic_id": topic_id}}, upsert=True)
+    await msg.reply_text(f"💾 {sc('preset saved')}: {name} → {sc('topic')} {topic_id}")
+
+
+async def usetopic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    if not context.args:
+        await msg.reply_text(sc("usage: /usetopic <name>"))
+        return
+    name = context.args[0].lower().strip()
+    doc = presets_col.find_one({"_id": name})
+    if not doc:
+        await msg.reply_text(f"❌ {sc('preset not found')}: {name}")
+        return
+    tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
+    if not tgt_chat:
+        await msg.reply_text(f"❌ {sc('set group first using /settopic')}")
+        return
+    settings_col.update_one(
+        {"_id": "target_topic_id"},
+        {"$set": {"value": str(doc["topic_id"])}},
+        upsert=True,
+    )
+    await msg.reply_text(f"🔀 {sc('active topic')}: {name} ({doc['topic_id']})")
+
+
+async def topics_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    rows = list(presets_col.find().sort("_id", 1))
+    cur_chat = (settings_col.find_one({"_id": "target_chat_id"}) or {}).get("value", "none")
+    cur_topic = (settings_col.find_one({"_id": "target_topic_id"}) or {}).get("value", "none")
+    lines = [
+        f"📌 {sc('current target')}: {cur_chat} | {sc('topic')} {cur_topic}",
+        f"🗂 {sc('saved presets')}:",
+    ]
+    if not rows:
+        lines.append(f"• {sc('no presets saved yet')}")
+    else:
+        for r in rows:
+            lines.append(f"• {r['_id']} → {r['topic_id']}")
+    await msg.reply_text("\n".join(lines))
 
 
 async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -139,7 +243,7 @@ async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user or not msg or not is_admin(user.id):
         return
     if not context.args:
-        await msg.reply_text("Usage: /setstring <session_string>")
+        await msg.reply_text(sc("usage: /setstring <session_string>"))
         return
     session_str = " ".join(context.args).strip()
     chat_id = update.effective_chat.id if update.effective_chat else user.id
@@ -150,7 +254,7 @@ async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "status": "pending",
         "created_at": datetime.now(timezone.utc),
     })
-    await msg.reply_text("⏳ Session update job queued.")
+    await msg.reply_text(f"⏳ {sc('session update job queued')}")
 
 
 async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -161,9 +265,9 @@ async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "1"}}, upsert=True)
     settings_col.update_one({"_id": "batch_seq"}, {"$set": {"value": 0}}, upsert=True)
     await msg.reply_text(
-        "📦 Multi-link batch mode ON!\n"
-        "अब एक-एक करके या एक साथ 10 लिंक्स भेजें (1, 2, 3... क्रम में queue होंगे)।\n"
-        "पूरा होने पर /done भेजें।"
+        f"📦 {sc('multi link batch mode on')}\n"
+        f"• {sc('send links one by one or together')}\n"
+        f"• {sc('finish with /done')}"
     )
 
 
@@ -174,7 +278,7 @@ async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "0"}}, upsert=True)
     pending = jobs_col.count_documents({"type": "batch_link", "status": "pending"})
-    await msg.reply_text(f"✅ Queue तैयार: {pending} links (हर लिंक के बाद 20s gap)।")
+    await msg.reply_text(f"✅ {sc('queue locked')}: {pending} {sc('links ready (20s gap)')}")
 
 
 async def clearqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -183,7 +287,7 @@ async def clearqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not user or not msg or not is_admin(user.id):
         return
     res = jobs_col.delete_many({"type": "batch_link", "status": "pending"})
-    await msg.reply_text(f"🗑 {res.deleted_count} pending jobs हटा दिए गए।")
+    await msg.reply_text(f"🗑 {sc('cleared pending jobs')}: {res.deleted_count}")
 
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -197,7 +301,12 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     has_sess = bool(settings_col.find_one({"_id": "session_string"}))
     pending = jobs_col.count_documents({"status": "pending"})
     await msg.reply_text(
-        f"Session in DB: {has_sess}\nBot: @{src}\nTarget: {tgt}\nTopic: {top}\nPending jobs: {pending}"
+        f"📊 {sc('system status')}\n"
+        f"• {sc('session in db')}: {sc(str(has_sess))}\n"
+        f"• {sc('source bot')}: @{src}\n"
+        f"• {sc('target chat')}: {tgt}\n"
+        f"• {sc('active topic')}: {top}\n"
+        f"• {sc('pending jobs')}: {pending}"
     )
 
 
@@ -218,7 +327,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
     tgt_topic = settings_col.find_one({"_id": "target_topic_id"})
     if not tgt_chat or not tgt_topic:
-        await msg.reply_text("❌ पहले /settopic <chat_id> <topic_id> सेट करें।")
+        await msg.reply_text(f"❌ {sc('set target first using /settopic <chat_id> <topic_id>')}")
         return
 
     collect_active = (settings_col.find_one({"_id": "batch_collect_active"}) or {}).get("value") == "1"
@@ -228,36 +337,38 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     queued_items = []
     skipped = 0
 
-    for idx, (bot_username, payload) in enumerate(links):
+    for idx, (bot_username, payload, t_override) in enumerate(links):
         chosen_bot = bot_username or default_bot
         if not chosen_bot:
             skipped += 1
             continue
 
         seq = _next_batch_seq() if collect_active else 0
+        final_topic = t_override if t_override is not None else int(tgt_topic["value"])
+
         jobs_col.insert_one({
             "type": "batch_link",
             "source_bot": chosen_bot,
             "payload": payload,
             "target_chat_id": int(tgt_chat["value"]),
-            "target_topic_id": int(tgt_topic["value"]),
+            "target_topic_id": final_topic,
             "requester_chat_id": chat_id,
             "batch_seq": seq,
             "cooldown_after_sec": 20,
             "status": "pending",
             "created_at": now + timedelta(milliseconds=idx),
         })
-        queued_items.append(f"{seq or '•'}. @{chosen_bot} → {payload}")
+        queued_items.append(f"{seq or '•'}. @{chosen_bot} → {sc('topic')} {final_topic}")
 
     if not queued_items:
-        await msg.reply_text("❌ Link में bot नहीं मिला और /setbot भी सेट नहीं है।")
+        await msg.reply_text(f"❌ {sc('no bot found in link and /setbot not set')}")
         return
 
-    reply = f"📥 Queued ({len(queued_items)}):\n" + "\n".join(queued_items[:15])
+    reply = f"📥 {sc('queued')} ({len(queued_items)}):\n" + "\n".join(queued_items[:15])
     if len(queued_items) > 15:
-        reply += f"\n...और {len(queued_items) - 15} links"
+        reply += f"\n...+{len(queued_items) - 15} {sc('more')}"
     if skipped:
-        reply += f"\n⚠️ {skipped} links skipped (no bot username)"
+        reply += f"\n⚠️ {skipped} {sc('skipped')}"
     await msg.reply_text(reply)
 
 
@@ -270,6 +381,11 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("setbot", setbot))
     app.add_handler(CommandHandler("settopic", settopic))
+    app.add_handler(CommandHandler("topic", change_topic_cmd))
+    app.add_handler(CommandHandler("chtopic", change_topic_cmd))
+    app.add_handler(CommandHandler("savetopic", savetopic_cmd))
+    app.add_handler(CommandHandler("usetopic", usetopic_cmd))
+    app.add_handler(CommandHandler("topics", topics_cmd))
     app.add_handler(CommandHandler("setstring", setstring_cmd))
     app.add_handler(CommandHandler("batch", batch_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
