@@ -35,9 +35,8 @@ forwarded_col = db["forwarded_msgs"]
 async def send_status(chat_id: int, text: str, message_id: Optional[int] = None) -> Optional[int]:
     base = f"https://api.telegram.org/bot{BOT_TOKEN}"
     payload = {"chat_id": chat_id, "text": text}
-    method = "sendMessage"
+    method = "editMessageText" if message_id is not None else "sendMessage"
     if message_id is not None:
-        method = "editMessageText"
         payload["message_id"] = message_id
 
     try:
@@ -47,7 +46,6 @@ async def send_status(chat_id: int, text: str, message_id: Optional[int] = None)
                 if data.get("ok"):
                     return data["result"]["message_id"]
                 if message_id is not None:
-                    # पुराना मैसेज edit न हो पाए तो नया भेज दें
                     async with session.post(
                         f"{base}/sendMessage",
                         json={"chat_id": chat_id, "text": text},
@@ -149,6 +147,13 @@ class BatchWorker:
                     await self._process_batch_job(job)
                     await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}})
 
+                    next_pending = await jobs_col.find_one({"type": "batch_link", "status": "pending"})
+                    if next_pending:
+                        gap = int(job.get("cooldown_after_sec", 20))
+                        if req_chat:
+                            await send_status(req_chat, f"⏸ अगली link {gap}s बाद शुरू होगी...")
+                        await asyncio.sleep(gap)
+
             except Exception as exc:
                 await jobs_col.update_one(
                     {"_id": job["_id"]},
@@ -166,6 +171,7 @@ class BatchWorker:
         target_chat_id = int(job["target_chat_id"])
         topic_id = int(job["target_topic_id"])
         req_chat = job.get("requester_chat_id")
+        seq = job.get("batch_seq", 0)
 
         peer = await self.client.get_chat(source_bot)
         started_at = time.monotonic()
@@ -174,11 +180,12 @@ class BatchWorker:
         self.batch_done_event.clear()
         self.active_job = {"source_bot_id": peer.id, "stop_reason": "timeout"}
 
+        prefix = f"#{seq} " if seq else ""
         status_msg_id: Optional[int] = None
         if req_chat:
             status_msg_id = await send_status(
                 req_chat,
-                f"🚀 @{source_bot} को trigger भेजा गया (`{payload}`)\n⏳ Files count: 0 | Idle limit: {int(IDLE_TIMEOUT_SEC)}s",
+                f"🚀 {prefix}@{source_bot} को trigger भेजा गया (`{payload}`)\n⏳ Files count: 0 | Idle limit: {int(IDLE_TIMEOUT_SEC)}s",
             )
 
         await self.client.send_message(peer.id, f"/start {payload}")
@@ -189,12 +196,10 @@ class BatchWorker:
             count = len(self.batch_ids)
             idle_left = max(0.0, IDLE_TIMEOUT_SEC - (now - self.last_file_at))
 
-            # फ़ाइलें आ चुकी हैं और 20s तक कोई नई फ़ाइल नहीं आई → बैच पूरा
             if count > 0 and (now - self.last_file_at) >= IDLE_TIMEOUT_SEC:
                 self.active_job["stop_reason"] = f"idle_{int(IDLE_TIMEOUT_SEC)}s"
                 break
 
-            # अधिकतम इंतज़ार सीमा
             if (now - started_at) >= MAX_BATCH_WAIT_SEC:
                 self.active_job["stop_reason"] = "max_wait"
                 break
@@ -202,7 +207,7 @@ class BatchWorker:
             if req_chat and (now - last_edit_at) >= PROGRESS_EDIT_INTERVAL_SEC:
                 status_msg_id = await send_status(
                     req_chat,
-                    f"📥 Counting from @{source_bot}...\n"
+                    f"📥 {prefix}Counting from @{source_bot}...\n"
                     f"• Counted: {count}\n"
                     f"• Idle timer: {idle_left:.1f}s / {int(IDLE_TIMEOUT_SEC)}s",
                     status_msg_id,
@@ -219,7 +224,7 @@ class BatchWorker:
         if req_chat:
             status_msg_id = await send_status(
                 req_chat,
-                f"✅ Batch closed ({stop_reason})\n• Total counted: {len(msg_ids)}\n• Forwarding → topic {topic_id}...",
+                f"✅ {prefix}Batch closed ({stop_reason})\n• Total counted: {len(msg_ids)}\n• Forwarding → topic {topic_id}...",
                 status_msg_id,
             )
 
@@ -253,7 +258,7 @@ class BatchWorker:
                     if req_chat:
                         status_msg_id = await send_status(
                             req_chat,
-                            f"📤 Forwarding to topic {topic_id}...\n"
+                            f"📤 {prefix}Forwarding to topic {topic_id}...\n"
                             f"• Counted: {len(msg_ids)}\n"
                             f"• Forwarded: {sent}/{len(pending)}",
                             status_msg_id,
@@ -275,7 +280,7 @@ class BatchWorker:
 
         if req_chat:
             summary = (
-                f"🏁 Done (@{source_bot} → topic {topic_id})\n"
+                f"🏁 {prefix}Done (@{source_bot} → topic {topic_id})\n"
                 f"• Stop reason: {stop_reason}\n"
                 f"• Counted: {len(msg_ids)}\n"
                 f"• Forwarded: {sent}"
