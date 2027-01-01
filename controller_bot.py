@@ -5,8 +5,15 @@ from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pymongo import MongoClient, ReturnDocument
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 MONGO_URI = os.environ["MONGO_URI"]
@@ -27,6 +34,12 @@ SMALL_CAPS_MAP = str.maketrans(
 
 def sc(text: str) -> str:
     return text.translate(SMALL_CAPS_MAP)
+
+
+def change_topic_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🔀 {sc('change topic')}", callback_data="chg_topic_prompt")]
+    ])
 
 
 DEEP_LINK_PATTERNS = [
@@ -122,7 +135,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• /setstring <session_string>\n"
         f"• /batch  |  /done  |  /clearqueue\n"
         f"• /status\n"
-        f"• {sc('inline topic override')}: <link> @t105"
+        f"• {sc('inline topic override')}: <link> @t105",
+        reply_markup=change_topic_keyboard(),
     )
 
 
@@ -150,11 +164,13 @@ async def settopic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, topic_id = context.args[0], context.args[1]
     settings_col.update_one({"_id": "target_chat_id"}, {"$set": {"value": chat_id}}, upsert=True)
     settings_col.update_one({"_id": "target_topic_id"}, {"$set": {"value": topic_id}}, upsert=True)
-    await msg.reply_text(f"✅ {sc('target updated')}: {chat_id} → {sc('topic')} {topic_id}")
+    await msg.reply_text(
+        f"✅ {sc('target updated')}: {chat_id} → {sc('topic')} {topic_id}",
+        reply_markup=change_topic_keyboard(),
+    )
 
 
 async def change_topic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """उसी forum group का topic बदलने के लिए (/topic या /chtopic)."""
     user = update.effective_user
     msg = update.effective_message
     if not user or not msg or not is_admin(user.id):
@@ -174,7 +190,8 @@ async def change_topic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await msg.reply_text(
         f"🔀 {sc('topic switched')}\n"
         f"• {sc('group')}: {tgt_chat['value']}\n"
-        f"• {sc('previous')}: {old_topic} → {sc('current')}: {new_topic}"
+        f"• {sc('previous')}: {old_topic} → {sc('current')}: {new_topic}",
+        reply_markup=change_topic_keyboard(),
     )
 
 
@@ -214,7 +231,10 @@ async def usetopic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         {"$set": {"value": str(doc["topic_id"])}},
         upsert=True,
     )
-    await msg.reply_text(f"🔀 {sc('active topic')}: {name} ({doc['topic_id']})")
+    await msg.reply_text(
+        f"🔀 {sc('active topic')}: {name} ({doc['topic_id']})",
+        reply_markup=change_topic_keyboard(),
+    )
 
 
 async def topics_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -234,7 +254,7 @@ async def topics_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     else:
         for r in rows:
             lines.append(f"• {r['_id']} → {r['topic_id']}")
-    await msg.reply_text("\n".join(lines))
+    await msg.reply_text("\n".join(lines), reply_markup=change_topic_keyboard())
 
 
 async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -306,8 +326,38 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• {sc('source bot')}: @{src}\n"
         f"• {sc('target chat')}: {tgt}\n"
         f"• {sc('active topic')}: {top}\n"
-        f"• {sc('pending jobs')}: {pending}"
+        f"• {sc('pending jobs')}: {pending}",
+        reply_markup=change_topic_keyboard(),
     )
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user or not is_admin(user.id):
+        return
+    await query.answer()
+
+    if query.data == "chg_topic_prompt":
+        tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
+        if not tgt_chat:
+            await query.message.reply_text(f"❌ {sc('set group first using /settopic <chat_id> <topic_id>')}")
+            return
+
+        settings_col.update_one(
+            {"_id": f"awaiting_topic:{user.id}"},
+            {"$set": {"value": "1"}},
+            upsert=True,
+        )
+        rows = list(presets_col.find().sort("_id", 1))
+        preset_line = ""
+        if rows:
+            preset_line = "\n" + sc("presets") + ": " + ", ".join(f"{r['_id']}({r['topic_id']})" for r in rows)
+
+        await query.message.reply_text(
+            f"🔀 {sc('now send your topic')} ({sc('id or preset name')})\n"
+            f"• {sc('group')}: {tgt_chat['value']}{preset_line}"
+        )
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -317,6 +367,42 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     text = (msg.text or msg.caption or "").strip()
+
+    awaiting_doc = settings_col.find_one({"_id": f"awaiting_topic:{user.id}"})
+    if awaiting_doc and awaiting_doc.get("value") == "1":
+        raw_val = text.lower()
+        topic_id: Optional[int] = None
+        if raw_val.lstrip("-").isdigit():
+            topic_id = int(raw_val)
+        else:
+            preset = presets_col.find_one({"_id": raw_val})
+            if preset:
+                topic_id = int(preset["topic_id"])
+
+        if topic_id is None:
+            await msg.reply_text(f"❌ {sc('send valid topic id or preset name')}")
+            return
+
+        tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
+        if not tgt_chat:
+            await msg.reply_text(f"❌ {sc('set group first using /settopic')}")
+            return
+
+        old_topic = (settings_col.find_one({"_id": "target_topic_id"}) or {}).get("value", "none")
+        settings_col.update_one({"_id": "target_topic_id"}, {"$set": {"value": str(topic_id)}}, upsert=True)
+        settings_col.delete_one({"_id": f"awaiting_topic:{user.id}"})
+
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+        await msg.reply_text(
+            f"✅ {sc('topic changed')}: {old_topic} → {topic_id}",
+            reply_markup=change_topic_keyboard(),
+        )
+        return
+
     links = extract_all_links(text)
     if not links:
         return
@@ -352,6 +438,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "payload": payload,
             "target_chat_id": int(tgt_chat["value"]),
             "target_topic_id": final_topic,
+            "topic_override": t_override,
             "requester_chat_id": chat_id,
             "batch_seq": seq,
             "cooldown_after_sec": 20,
@@ -369,7 +456,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         reply += f"\n...+{len(queued_items) - 15} {sc('more')}"
     if skipped:
         reply += f"\n⚠️ {skipped} {sc('skipped')}"
-    await msg.reply_text(reply)
+    await msg.reply_text(reply, reply_markup=change_topic_keyboard())
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -391,6 +478,7 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("clearqueue", clearqueue_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_link)
     )
