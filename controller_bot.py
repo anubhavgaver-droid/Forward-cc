@@ -1,10 +1,10 @@
 import os
 import re
-from datetime import datetime, timezone
-from typing import Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -40,34 +40,52 @@ def is_admin(uid: Optional[int]) -> bool:
     return bool(uid) and (not ADMIN_IDS or uid in ADMIN_IDS)
 
 
-def parse_link(text: str) -> Optional[Tuple[Optional[str], str]]:
-    text = text.strip()
+def extract_all_links(text: str) -> List[Tuple[Optional[str], str]]:
+    found: List[Tuple[Optional[str], str]] = []
+    seen = set()
 
     for pattern in DEEP_LINK_PATTERNS[:2]:
-        match = pattern.search(text)
-        if match:
+        for match in pattern.finditer(text):
             bot_username = match.group(1)
             payload = unquote(match.group(2)).strip()
-            if payload:
-                return bot_username, payload
+            key = (bot_username.lower(), payload)
+            if payload and key not in seen:
+                seen.add(key)
+                found.append((bot_username, payload))
 
-    msg_match = DEEP_LINK_PATTERNS[2].search(text)
-    if msg_match:
-        decoded_url = unquote(msg_match.group(1))
+    for match in DEEP_LINK_PATTERNS[2].finditer(text):
+        decoded_url = unquote(match.group(1))
         parsed = urlparse(decoded_url)
         qs = parse_qs(parsed.query)
         payload = (qs.get("start") or [None])[0]
         parts = [p for p in parsed.path.split("/") if p]
         bot_username = parts[0] if parts else None
-        if payload:
-            return bot_username, payload.strip()
+        key = ((bot_username or "").lower(), (payload or "").strip())
+        if payload and key not in seen:
+            seen.add(key)
+            found.append((bot_username, payload.strip()))
 
-    start_match = re.match(r"^/start(?:@[A-Za-z0-9_]+)?\s+(.+)$", text, re.IGNORECASE)
-    if start_match:
-        payload = start_match.group(1).strip()
-        return (None, payload) if payload else None
+    for line in text.splitlines():
+        line = line.strip()
+        start_match = re.match(r"^/start(?:@[A-Za-z0-9_]+)?\s+(.+)$", line, re.IGNORECASE)
+        if start_match:
+            payload = start_match.group(1).strip()
+            key = ("", payload)
+            if payload and key not in seen:
+                seen.add(key)
+                found.append((None, payload))
 
-    return None
+    return found
+
+
+def _next_batch_seq() -> int:
+    doc = settings_col.find_one_and_update(
+        {"_id": "batch_seq"},
+        {"$inc": {"value": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["value"])
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -80,6 +98,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/setbot @Links_123bot\n"
         "/settopic -1001234567890 42\n"
         "/setstring <session_string>\n"
+        "/batch — multi-link queue ON\n"
+        "/done — multi-link queue lock\n"
+        "/clearqueue — pending links हटाएं\n"
         "/status\n"
         "या सीधे deep link भेजें।"
     )
@@ -132,6 +153,39 @@ async def setstring_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await msg.reply_text("⏳ Session update job queued.")
 
 
+async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "1"}}, upsert=True)
+    settings_col.update_one({"_id": "batch_seq"}, {"$set": {"value": 0}}, upsert=True)
+    await msg.reply_text(
+        "📦 Multi-link batch mode ON!\n"
+        "अब एक-एक करके या एक साथ 10 लिंक्स भेजें (1, 2, 3... क्रम में queue होंगे)।\n"
+        "पूरा होने पर /done भेजें।"
+    )
+
+
+async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    settings_col.update_one({"_id": "batch_collect_active"}, {"$set": {"value": "0"}}, upsert=True)
+    pending = jobs_col.count_documents({"type": "batch_link", "status": "pending"})
+    await msg.reply_text(f"✅ Queue तैयार: {pending} links (हर लिंक के बाद 20s gap)।")
+
+
+async def clearqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        return
+    res = jobs_col.delete_many({"type": "batch_link", "status": "pending"})
+    await msg.reply_text(f"🗑 {res.deleted_count} pending jobs हटा दिए गए।")
+
+
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
@@ -154,18 +208,12 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     text = (msg.text or msg.caption or "").strip()
-    parsed = parse_link(text)
-    if not parsed:
+    links = extract_all_links(text)
+    if not links:
         return
 
-    bot_username, payload = parsed
-    if not bot_username:
-        doc = settings_col.find_one({"_id": "default_source_bot"})
-        bot_username = doc["value"] if doc else None
-
-    if not bot_username:
-        await msg.reply_text("❌ Link में bot नहीं है और /setbot भी सेट नहीं है।")
-        return
+    default_bot_doc = settings_col.find_one({"_id": "default_source_bot"})
+    default_bot = default_bot_doc["value"] if default_bot_doc else None
 
     tgt_chat = settings_col.find_one({"_id": "target_chat_id"})
     tgt_topic = settings_col.find_one({"_id": "target_topic_id"})
@@ -173,21 +221,44 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text("❌ पहले /settopic <chat_id> <topic_id> सेट करें।")
         return
 
+    collect_active = (settings_col.find_one({"_id": "batch_collect_active"}) or {}).get("value") == "1"
     chat_id = update.effective_chat.id if update.effective_chat else user.id
-    job_id = jobs_col.insert_one({
-        "type": "batch_link",
-        "source_bot": bot_username,
-        "payload": payload,
-        "target_chat_id": int(tgt_chat["value"]),
-        "target_topic_id": int(tgt_topic["value"]),
-        "requester_chat_id": chat_id,
-        "status": "pending",
-        "created_at": datetime.now(timezone.utc),
-    }).inserted_id
+    now = datetime.now(timezone.utc)
 
-    await msg.reply_text(
-        f"📥 Queued ({job_id})\nBot: @{bot_username}\nPayload: {payload}\nTopic: {tgt_topic['value']}"
-    )
+    queued_items = []
+    skipped = 0
+
+    for idx, (bot_username, payload) in enumerate(links):
+        chosen_bot = bot_username or default_bot
+        if not chosen_bot:
+            skipped += 1
+            continue
+
+        seq = _next_batch_seq() if collect_active else 0
+        jobs_col.insert_one({
+            "type": "batch_link",
+            "source_bot": chosen_bot,
+            "payload": payload,
+            "target_chat_id": int(tgt_chat["value"]),
+            "target_topic_id": int(tgt_topic["value"]),
+            "requester_chat_id": chat_id,
+            "batch_seq": seq,
+            "cooldown_after_sec": 20,
+            "status": "pending",
+            "created_at": now + timedelta(milliseconds=idx),
+        })
+        queued_items.append(f"{seq or '•'}. @{chosen_bot} → {payload}")
+
+    if not queued_items:
+        await msg.reply_text("❌ Link में bot नहीं मिला और /setbot भी सेट नहीं है।")
+        return
+
+    reply = f"📥 Queued ({len(queued_items)}):\n" + "\n".join(queued_items[:15])
+    if len(queued_items) > 15:
+        reply += f"\n...और {len(queued_items) - 15} links"
+    if skipped:
+        reply += f"\n⚠️ {skipped} links skipped (no bot username)"
+    await msg.reply_text(reply)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -200,6 +271,9 @@ def build_controller_app() -> Application:
     app.add_handler(CommandHandler("setbot", setbot))
     app.add_handler(CommandHandler("settopic", settopic))
     app.add_handler(CommandHandler("setstring", setstring_cmd))
+    app.add_handler(CommandHandler("batch", batch_cmd))
+    app.add_handler(CommandHandler("done", done_cmd))
+    app.add_handler(CommandHandler("clearqueue", clearqueue_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_link)
