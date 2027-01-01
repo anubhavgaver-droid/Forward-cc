@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 from typing import Dict, List, Optional
 
 import aiohttp
@@ -15,6 +16,10 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 MONGO_URI = os.environ["MONGO_URI"]
 DB_NAME = os.environ.get("MONGO_DB", "tg_batch_forwarder")
 
+IDLE_TIMEOUT_SEC = float(os.environ.get("IDLE_TIMEOUT_SEC", "20"))
+MAX_BATCH_WAIT_SEC = float(os.environ.get("MAX_BATCH_WAIT_SEC", "600"))
+PROGRESS_EDIT_INTERVAL_SEC = float(os.environ.get("PROGRESS_EDIT_INTERVAL_SEC", "3.0"))
+
 DELETE_NOTICE_RE = re.compile(
     r"(these\s+files?\s+will\s+be\s+deleted|deleted\s+in\s+(5|five)\s*min)",
     re.IGNORECASE,
@@ -27,13 +32,32 @@ jobs_col = db["jobs"]
 forwarded_col = db["forwarded_msgs"]
 
 
-async def notify_user(chat_id: int, text: str) -> None:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+async def send_status(chat_id: int, text: str, message_id: Optional[int] = None) -> Optional[int]:
+    base = f"https://api.telegram.org/bot{BOT_TOKEN}"
+    payload = {"chat_id": chat_id, "text": text}
+    method = "sendMessage"
+    if message_id is not None:
+        method = "editMessageText"
+        payload["message_id"] = message_id
+
     try:
         async with aiohttp.ClientSession() as session:
-            await session.post(url, json={"chat_id": chat_id, "text": text})
+            async with session.post(f"{base}/{method}", json=payload) as resp:
+                data = await resp.json()
+                if data.get("ok"):
+                    return data["result"]["message_id"]
+                if message_id is not None:
+                    # पुराना मैसेज edit न हो पाए तो नया भेज दें
+                    async with session.post(
+                        f"{base}/sendMessage",
+                        json={"chat_id": chat_id, "text": text},
+                    ) as resp2:
+                        data2 = await resp2.json()
+                        if data2.get("ok"):
+                            return data2["result"]["message_id"]
     except Exception as exc:
-        print(f"Notify error: {exc}")
+        print(f"Status update error: {exc}")
+    return message_id
 
 
 class BatchWorker:
@@ -41,6 +65,7 @@ class BatchWorker:
         self.client: Optional[Client] = None
         self.active_job: Optional[dict] = None
         self.batch_ids: List[int] = []
+        self.last_file_at: float = 0.0
         self.batch_done_event = asyncio.Event()
         self.lock = asyncio.Lock()
 
@@ -64,11 +89,13 @@ class BatchWorker:
 
             text = (msg.text or msg.caption or "").strip()
             if DELETE_NOTICE_RE.search(text):
+                self.active_job["stop_reason"] = "delete_notice"
                 self.batch_done_event.set()
                 return
 
             if msg.media:
                 self.batch_ids.append(msg.id)
+                self.last_file_at = time.monotonic()
 
         return client
 
@@ -116,7 +143,7 @@ class BatchWorker:
                     info = await self.switch_session(job["session_string"])
                     await jobs_col.update_one({"_id": job["_id"]}, {"$set": {"status": "done"}})
                     if req_chat:
-                        await notify_user(req_chat, f"✅ Session active: {info}")
+                        await send_status(req_chat, f"✅ Session active: {info}")
 
                 elif job["type"] == "batch_link":
                     await self._process_batch_job(job)
@@ -128,7 +155,7 @@ class BatchWorker:
                     {"$set": {"status": "failed", "error": str(exc)}},
                 )
                 if req_chat:
-                    await notify_user(req_chat, f"❌ Job failed: {exc}")
+                    await send_status(req_chat, f"❌ Job failed: {exc}")
 
     async def _process_batch_job(self, job: Dict) -> None:
         if self.client is None:
@@ -141,20 +168,60 @@ class BatchWorker:
         req_chat = job.get("requester_chat_id")
 
         peer = await self.client.get_chat(source_bot)
+        started_at = time.monotonic()
         self.batch_ids = []
+        self.last_file_at = started_at
         self.batch_done_event.clear()
-        self.active_job = {"source_bot_id": peer.id}
+        self.active_job = {"source_bot_id": peer.id, "stop_reason": "timeout"}
+
+        status_msg_id: Optional[int] = None
+        if req_chat:
+            status_msg_id = await send_status(
+                req_chat,
+                f"🚀 @{source_bot} को trigger भेजा गया (`{payload}`)\n⏳ Files count: 0 | Idle limit: {int(IDLE_TIMEOUT_SEC)}s",
+            )
 
         await self.client.send_message(peer.id, f"/start {payload}")
 
-        try:
-            await asyncio.wait_for(self.batch_done_event.wait(), timeout=240)
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            msg_ids = list(self.batch_ids)
-            self.active_job = None
-            self.batch_ids = []
+        last_edit_at = 0.0
+        while not self.batch_done_event.is_set():
+            now = time.monotonic()
+            count = len(self.batch_ids)
+            idle_left = max(0.0, IDLE_TIMEOUT_SEC - (now - self.last_file_at))
+
+            # फ़ाइलें आ चुकी हैं और 20s तक कोई नई फ़ाइल नहीं आई → बैच पूरा
+            if count > 0 and (now - self.last_file_at) >= IDLE_TIMEOUT_SEC:
+                self.active_job["stop_reason"] = f"idle_{int(IDLE_TIMEOUT_SEC)}s"
+                break
+
+            # अधिकतम इंतज़ार सीमा
+            if (now - started_at) >= MAX_BATCH_WAIT_SEC:
+                self.active_job["stop_reason"] = "max_wait"
+                break
+
+            if req_chat and (now - last_edit_at) >= PROGRESS_EDIT_INTERVAL_SEC:
+                status_msg_id = await send_status(
+                    req_chat,
+                    f"📥 Counting from @{source_bot}...\n"
+                    f"• Counted: {count}\n"
+                    f"• Idle timer: {idle_left:.1f}s / {int(IDLE_TIMEOUT_SEC)}s",
+                    status_msg_id,
+                )
+                last_edit_at = now
+
+            await asyncio.sleep(0.5)
+
+        stop_reason = (self.active_job or {}).get("stop_reason", "done")
+        msg_ids = list(self.batch_ids)
+        self.active_job = None
+        self.batch_ids = []
+
+        if req_chat:
+            status_msg_id = await send_status(
+                req_chat,
+                f"✅ Batch closed ({stop_reason})\n• Total counted: {len(msg_ids)}\n• Forwarding → topic {topic_id}...",
+                status_msg_id,
+            )
 
         pending = []
         for mid in msg_ids:
@@ -163,6 +230,9 @@ class BatchWorker:
                 pending.append(mid)
 
         sent = 0
+        failed_chunks = 0
+        last_error = ""
+
         async with self.lock:
             for i in range(0, len(pending), 20):
                 chunk = pending[i : i + 20]
@@ -180,12 +250,36 @@ class BatchWorker:
                             upsert=True,
                         )
                     sent += len(chunk)
+                    if req_chat:
+                        status_msg_id = await send_status(
+                            req_chat,
+                            f"📤 Forwarding to topic {topic_id}...\n"
+                            f"• Counted: {len(msg_ids)}\n"
+                            f"• Forwarded: {sent}/{len(pending)}",
+                            status_msg_id,
+                        )
                     await asyncio.sleep(2.5)
                 except FloodWait as fw:
+                    if req_chat:
+                        status_msg_id = await send_status(
+                            req_chat,
+                            f"⏸ FloodWait {fw.value}s... ({sent}/{len(pending)} done)",
+                            status_msg_id,
+                        )
                     await asyncio.sleep(fw.value + 2)
+                except Exception as exc:
+                    failed_chunks += 1
+                    last_error = str(exc)
+                    print(f"Forward error ({chunk}): {exc}")
+                    break
 
         if req_chat:
-            await notify_user(
-                req_chat,
-                f"✅ @{source_bot} batch done: counted={len(msg_ids)}, forwarded={sent} → topic {topic_id}",
+            summary = (
+                f"🏁 Done (@{source_bot} → topic {topic_id})\n"
+                f"• Stop reason: {stop_reason}\n"
+                f"• Counted: {len(msg_ids)}\n"
+                f"• Forwarded: {sent}"
             )
+            if failed_chunks:
+                summary += f"\n• Error: {last_error}"
+            await send_status(req_chat, summary, status_msg_id)
